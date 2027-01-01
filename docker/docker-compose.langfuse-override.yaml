@@ -1,0 +1,57 @@
+# Sovereign Fleet Langfuse v4 OTLP override for Dify (project: dify-project).
+# Zero upstream code edits — wires Dify's native OpenTelemetry HTTP span exporter
+# (api/extensions/ext_otel.py) to self-hosted Langfuse v4.97.0 (https://langfuse.intra).
+#
+# Usage (inject LANGFUSE_OTLP_AUTH_B64 in memory via pass-cli — never commit secrets):
+#   pass-cli run --env-file ../.env.pass -- sh -c \
+#     'LANGFUSE_OTLP_AUTH_B64=$(printf "%s:%s" "$LANGFUSE_PUBLIC_KEY" "$LANGFUSE_SECRET_KEY" | base64 -w0) \
+#      docker compose -f docker-compose.yaml -f docker-compose.langfuse-override.yaml up -d api worker worker_beat'
+#
+# See ../docs/LANGFUSE.md for full setup, CA trust, and double-trace prevention.
+
+x-langfuse-otel-env: &langfuse-otel-env
+  ENABLE_OTEL: "true"
+  OTEL_EXPORTER_TYPE: "otlp"
+  OTEL_EXPORTER_OTLP_PROTOCOL: "http"
+  # Standard OTel env + Dify OTelConfig (api/configs/observability/otel/otel_config.py)
+  OTEL_EXPORTER_OTLP_ENDPOINT: "https://langfuse.intra/api/public/otel"
+  OTLP_BASE_ENDPOINT: "https://langfuse.intra/api/public/otel"
+  OTLP_TRACE_ENDPOINT: "https://langfuse.intra/api/public/otel/v1/traces"
+  # Keep OTLP_API_KEY empty so api/extensions/ext_otel.py does not inject Bearer auth;
+  # the OTel HTTP exporter then reads Basic Auth from OTEL_EXPORTER_OTLP_HEADERS below.
+  OTLP_API_KEY: ""
+  OTEL_EXPORTER_OTLP_HEADERS: "Authorization=Basic ${LANGFUSE_OTLP_AUTH_B64:?Set LANGFUSE_OTLP_AUTH_B64 to base64(LANGFUSE_PUBLIC_KEY:LANGFUSE_SECRET_KEY)}"
+  OTEL_EXPORTER_OTLP_TRACES_HEADERS: "Authorization=Basic ${LANGFUSE_OTLP_AUTH_B64:?Set LANGFUSE_OTLP_AUTH_B64 to base64(LANGFUSE_PUBLIC_KEY:LANGFUSE_SECRET_KEY)}"
+  OTEL_SAMPLING_RATE: "${OTEL_SAMPLING_RATE:-1.0}"
+  OTEL_RESOURCE_ATTRIBUTES: "service.name=dify,deployment.environment=${LANGFUSE_TRACING_ENVIRONMENT:-prod},langfuse.environment=${LANGFUSE_TRACING_ENVIRONMENT:-prod}"
+  # Private DOODLY Homelab Root CA trust for https://langfuse.intra
+  OTEL_EXPORTER_OTLP_CERTIFICATE: "/etc/ssl/certs/homelab-ca.crt"
+  SSL_CERT_FILE: "/etc/ssl/certs/homelab-ca.crt"
+  REQUESTS_CA_BUNDLE: "/etc/ssl/certs/homelab-ca.crt"
+
+x-langfuse-ca-volume: &langfuse-ca-volume
+  - ${HOMELAB_CA_CERT:-./homelab-ca.crt}:/etc/ssl/certs/homelab-ca.crt:ro
+
+services:
+  api:
+    environment:
+      <<: *langfuse-otel-env
+    volumes: *langfuse-ca-volume
+
+  worker:
+    environment:
+      <<: *langfuse-otel-env
+    volumes: *langfuse-ca-volume
+
+  worker_beat:
+    environment:
+      <<: *langfuse-otel-env
+    volumes: *langfuse-ca-volume
+
+# Verified 2027-01-01 noise-filter extension (silences Redis/SQLAlchemy/Celery/health infra spans):
+# Add to api & worker services alongside OTEL_EXPORTER_OTLP_TRACES_HEADERS in ACL-locked .env.langfuse:
+#   PYTHONPATH: /app/otel_filter
+#   OTEL_PYTHON_DISABLED_INSTRUMENTATIONS: redis,sqlalchemy,celery
+#   OTEL_PYTHON_FLASK_EXCLUDED_URLS: /health,/ready,/metrics,/console/api/ping
+#   volumes:
+#     - ./otel_filter:/app/otel_filter:ro
